@@ -48,6 +48,20 @@ pub struct PoolConfig {
     /// Path to durable PPS payout state.
     pub payout_state_path: Option<PathBuf>,
 
+    /// Solo mining: pay the coinbase miner share to `solo_payout_address`
+    /// and skip PPS payout accounting.
+    pub solo_mode: bool,
+
+    /// Transparent payout address used when `solo_mode` is true (`t1`/`t3`,
+    /// or testnet `tm`/`t2`).
+    pub solo_payout_address: Option<String>,
+
+    /// Optional JSON stats endpoint (`GET /stats`).
+    pub stats_addr: Option<SocketAddr>,
+
+    /// When false, share difficulty stays at `initial_difficulty`.
+    pub vardiff_enabled: bool,
+
     /// Enable Noise encryption for miner connections
     pub noise_enabled: bool,
 
@@ -161,6 +175,12 @@ pub enum ConfigError {
     /// control_addr binds a non-loopback address without the explicit
     /// `allow_non_loopback_bind` opt-in
     ControlAddrNonLoopbackBind(SocketAddr),
+    /// Solo mode requires a valid transparent payout address
+    SoloMissingPayoutAddress,
+    /// Solo payout address failed decoding
+    SoloInvalidPayoutAddress(String),
+    /// Solo mode does not run Job Declaration
+    SoloJdUnsupported,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -230,6 +250,15 @@ impl std::fmt::Display for ConfigError {
                      with TLS, or set allow_non_loopback_bind=true to override",
                     addr
                 )
+            }
+            ConfigError::SoloMissingPayoutAddress => {
+                write!(f, "solo_mode requires solo_payout_address")
+            }
+            ConfigError::SoloInvalidPayoutAddress(reason) => {
+                write!(f, "solo_payout_address is invalid: {reason}")
+            }
+            ConfigError::SoloJdUnsupported => {
+                write!(f, "solo_mode cannot be combined with jd_listen_addr")
             }
         }
     }
@@ -342,6 +371,22 @@ impl PoolConfig {
             return Err(ConfigError::ControlAddrNonLoopbackBind(addr));
         }
 
+        if self.solo_mode {
+            if self.jd_listen_addr.is_some() {
+                return Err(ConfigError::SoloJdUnsupported);
+            }
+            let Some(address) = self.solo_payout_address.as_deref() else {
+                return Err(ConfigError::SoloMissingPayoutAddress);
+            };
+            zcash_coinbase::address::script_for_transparent_address(address).map_err(|e| {
+                if address.trim().is_empty() {
+                    ConfigError::SoloMissingPayoutAddress
+                } else {
+                    ConfigError::SoloInvalidPayoutAddress(e.to_string())
+                }
+            })?;
+        }
+
         Ok(())
     }
 }
@@ -361,6 +406,10 @@ impl Default for PoolConfig {
             jd_listen_addr: None, // Disabled by default
             pool_payout_script: None,
             payout_state_path: Some(PathBuf::from("payout-state.json")),
+            solo_mode: false,
+            solo_payout_address: None,
+            stats_addr: None,
+            vardiff_enabled: true,
             noise_enabled: false,
             noise_private_key_path: None,
             jd_noise_enabled: false,
@@ -740,5 +789,73 @@ mod tests {
         cfg.jd_listen_addr = Some("127.0.0.1:3334".parse().unwrap());
         cfg.pool_payout_script = Some(vec![]);
         assert_eq!(cfg.validate(), Err(ConfigError::JdMissingPayoutScript));
+    }
+
+    fn synthetic_t1() -> String {
+        // Mainnet P2PKH prefix plus 20 bytes of 0x11. Not a real wallet.
+        // The checksum is produced by the same base58check rule the decoder uses.
+        const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut payload = vec![0x1C, 0xB8];
+        payload.extend_from_slice(&[0x11; 20]);
+        let checksum = {
+            use sha2::{Digest, Sha256};
+            let first = Sha256::digest(&payload);
+            Sha256::digest(first)
+        };
+        payload.extend_from_slice(&checksum[..4]);
+        let mut digits = vec![0u8];
+        for &byte in &payload {
+            let mut carry = u32::from(byte);
+            for digit in digits.iter_mut().rev() {
+                carry += u32::from(*digit) << 8;
+                *digit = (carry % 58) as u8;
+                carry /= 58;
+            }
+            while carry > 0 {
+                digits.insert(0, (carry % 58) as u8);
+                carry /= 58;
+            }
+        }
+        let start = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
+        digits[start..]
+            .iter()
+            .map(|d| ALPHABET[*d as usize] as char)
+            .collect()
+    }
+
+    #[test]
+    fn solo_mode_requires_payout_address() {
+        let mut cfg = valid_config();
+        cfg.solo_mode = true;
+        assert_eq!(cfg.validate(), Err(ConfigError::SoloMissingPayoutAddress));
+    }
+
+    #[test]
+    fn solo_mode_accepts_synthetic_t1() {
+        let mut cfg = valid_config();
+        cfg.solo_mode = true;
+        cfg.solo_payout_address = Some(synthetic_t1());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn solo_mode_rejects_jd() {
+        let mut cfg = valid_config();
+        cfg.solo_mode = true;
+        cfg.solo_payout_address = Some(synthetic_t1());
+        cfg.jd_listen_addr = Some("127.0.0.1:3334".parse().unwrap());
+        cfg.pool_payout_script = Some(vec![0x51]);
+        assert_eq!(cfg.validate(), Err(ConfigError::SoloJdUnsupported));
+    }
+
+    #[test]
+    fn solo_mode_rejects_invalid_address() {
+        let mut cfg = valid_config();
+        cfg.solo_mode = true;
+        cfg.solo_payout_address = Some("t1notavalidaddress".to_string());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::SoloInvalidPayoutAddress(_))
+        ));
     }
 }

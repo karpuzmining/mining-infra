@@ -20,6 +20,8 @@ use crate::relay::RelayHandle;
 use crate::security::{ConnectionTracker, SequenceCheckResult, SequenceValidator, TimingJitter};
 use crate::session::{ServerMessage, Session, SessionMessage, Transport};
 use crate::share::ShareProcessor;
+use crate::solo::apply_solo_payout;
+use crate::stats::{StatsCollector, start_stats_server};
 use hex;
 use sovright_noise::{Keypair, NoiseResponder};
 use sovright_telemetry::{LogFormat, PoolMetrics, init_logging, start_metrics_server};
@@ -114,6 +116,10 @@ pub struct PoolServer {
     miner_slots: Arc<Semaphore>,
     /// Limits concurrent JD handshakes and sessions.
     jd_slots: Arc<Semaphore>,
+    /// Solo-mode payout script. `None` outside solo mode.
+    solo_payout_script: Option<Vec<u8>>,
+    /// In-memory counters for the JSON stats endpoint.
+    stats: Arc<StatsCollector>,
 }
 
 /// Cap on distinct accepted worker identities per process. Identities are
@@ -241,8 +247,24 @@ impl PoolServer {
         // Create session channel (buffered to handle bursts)
         let (session_tx, session_rx) = mpsc::channel(10000);
 
+        // Solo mode pays the coinbase directly and does not keep a PPS ledger.
+        let solo_payout_script = if config.solo_mode {
+            let address = config.solo_payout_address.as_deref().ok_or_else(|| {
+                PoolError::Config("solo_mode requires solo_payout_address".into())
+            })?;
+            Some(
+                zcash_coinbase::address::script_for_transparent_address(address)
+                    .map_err(|e| PoolError::Config(format!("solo_payout_address: {e}")))?,
+            )
+        } else {
+            None
+        };
+
         // Create payout tracker (shared with JD server)
-        let payout_tracker = Arc::new(if let Some(ref path) = config.payout_state_path {
+        let payout_tracker = Arc::new(if config.solo_mode {
+            info!("Solo mode: PPS payout state disabled");
+            PayoutTracker::default()
+        } else if let Some(ref path) = config.payout_state_path {
             info!(path = %path.display(), "Payout state persistence enabled");
             PayoutTracker::with_persistence(Duration::from_secs(600), path.clone())
                 .map_err(|e| PoolError::Config(format!("Failed to load payout state: {}", e)))?
@@ -348,6 +370,8 @@ impl PoolServer {
             connection_times: Arc::new(RwLock::new(HashMap::new())),
             miner_slots: Arc::new(Semaphore::new(max_connections)),
             jd_slots: Arc::new(Semaphore::new(max_connections)),
+            solo_payout_script,
+            stats: Arc::new(StatsCollector::new()),
         })
     }
 
@@ -373,6 +397,31 @@ impl PoolServer {
             let metrics = Arc::clone(&self.metrics);
             tokio::spawn(async move {
                 start_metrics_server(metrics_addr, metrics).await;
+            });
+        }
+
+        // Start JSON stats server if configured
+        if let Some(stats_addr) = self.config.stats_addr {
+            let stats = Arc::clone(&self.stats);
+            let sessions = Arc::clone(&self.sessions);
+            let hashrates = Arc::clone(&self.worker_hashrate_tracker);
+            let mode = if self.config.solo_mode {
+                "solo"
+            } else {
+                "pool"
+            };
+            tokio::spawn(async move {
+                start_stats_server(stats_addr, move || {
+                    let stats = Arc::clone(&stats);
+                    let sessions = Arc::clone(&sessions);
+                    let hashrates = Arc::clone(&hashrates);
+                    async move {
+                        let connected = sessions.read().await.len();
+                        let rates = hashrates.estimate_hashrate_per_miner();
+                        stats.snapshot(mode, connected, &rates).await
+                    }
+                })
+                .await;
             });
         }
 
@@ -799,12 +848,17 @@ impl PoolServer {
             }
         };
 
-        // Create vardiff config
+        // Create vardiff config. Fixed difficulty keeps min and max equal so
+        // ASIC ports can hold a constant share target.
         let vardiff_config = VardiffConfig {
             target_shares_per_minute: ctx.config.target_shares_per_minute,
             initial_difficulty: ctx.config.initial_difficulty,
             min_difficulty: ctx.config.initial_difficulty,
-            max_difficulty: 1e12,
+            max_difficulty: if ctx.config.vardiff_enabled {
+                1e12
+            } else {
+                ctx.config.initial_difficulty
+            },
             retarget_interval: Duration::from_secs(90),
             variance_tolerance: 0.25,
             ..Default::default()
@@ -943,7 +997,13 @@ impl PoolServer {
 
     /// Handle a new block template
     async fn handle_new_template(&self, template: BlockTemplate) -> Result<()> {
+        let template = if let Some(script) = &self.solo_payout_script {
+            apply_solo_payout(template, script).map_err(PoolError::TemplateProvider)?
+        } else {
+            template
+        };
         let height = template.height;
+        self.stats.set_template_height(height).await;
         info!("New template at height {}", height);
 
         // Update JD Server's current prev_hash (for stale detection)
@@ -1192,6 +1252,8 @@ impl PoolServer {
                         "Rejecting non-monotonic sequence {} for channel {}",
                         share.sequence_number, channel_id
                     );
+                    let worker = self.worker_label_for(channel_id).await;
+                    self.stats.record_rejected(&worker).await;
                     return response_tx
                         .send(ShareResult::Rejected(
                             zcash_mining_protocol::messages::RejectReason::Other(
@@ -1207,6 +1269,8 @@ impl PoolServer {
                         "Replay detected: channel {} seq {} - rejecting share",
                         channel_id, share.sequence_number
                     );
+                    let worker = self.worker_label_for(channel_id).await;
+                    self.stats.record_rejected(&worker).await;
                     return response_tx
                         .send(ShareResult::Rejected(
                             zcash_mining_protocol::messages::RejectReason::Duplicate,
@@ -1224,6 +1288,8 @@ impl PoolServer {
                 && !channel.check_rate_limit()
             {
                 debug!("Rate limiting channel {}", channel_id);
+                let worker = self.worker_label_for(channel_id).await;
+                self.stats.record_rejected(&worker).await;
                 return response_tx
                     .send(ShareResult::Rejected(
                         zcash_mining_protocol::messages::RejectReason::Other(
@@ -1238,12 +1304,24 @@ impl PoolServer {
         // Grab the job without holding the lock during validation.
         // Use is_job_active() which checks BOTH the active flag AND the TTL,
         // matching the Quint spec's job expiry model.
-        let (job, template) = {
+        let job_lookup = {
             let channels = self.channels.read().await;
             let channel = channels
                 .get(&channel_id)
                 .ok_or(PoolError::UnknownChannel(channel_id))?;
             if !channel.is_job_active(share.job_id) {
+                Err(resolve_worker_label(&channel.worker_identity, channel_id))
+            } else {
+                let channel_job = channel
+                    .get_job(share.job_id)
+                    .ok_or(PoolError::UnknownJob(share.job_id))?;
+                Ok((channel_job.job.clone(), Arc::clone(&channel_job.template)))
+            }
+        };
+        let (job, template) = match job_lookup {
+            Ok(found) => found,
+            Err(worker) => {
+                self.stats.record_rejected(&worker).await;
                 return response_tx
                     .send(ShareResult::Rejected(
                         zcash_mining_protocol::messages::RejectReason::StaleJob,
@@ -1251,10 +1329,6 @@ impl PoolServer {
                     .map_err(|_| PoolError::ChannelSend)
                     .map(|_| ());
             }
-            let channel_job = channel
-                .get_job(share.job_id)
-                .ok_or(PoolError::UnknownJob(share.job_id))?;
-            (channel_job.job.clone(), Arc::clone(&channel_job.template))
         };
         let block_target = template.target.0;
 
@@ -1349,6 +1423,7 @@ impl PoolServer {
                 if validation.accepted && stale_after_validation {
                     self.metrics.record_share_rejected("StaleJob");
                     self.metrics.record_worker_share_rejected(&worker_label);
+                    self.stats.record_rejected(&worker_label).await;
                     debug!(
                         "Rejecting share from channel {} because job {} became stale during validation",
                         channel_id, share.job_id
@@ -1402,9 +1477,11 @@ impl PoolServer {
                         // per-worker block-found stats (the normal accepted path
                         // records this too).
                         self.metrics.record_worker_block_found(&worker_label);
+                        self.stats.record_block(&worker_label).await;
                     }
                     self.metrics.record_share_rejected("CrossPathDuplicate");
                     self.metrics.record_worker_share_rejected(&worker_label);
+                    self.stats.record_rejected(&worker_label).await;
                     debug!(
                         "Rejecting share from channel {} as cross-path duplicate (payout already issued via jd-server)",
                         channel_id
@@ -1454,7 +1531,11 @@ impl PoolServer {
                     }
                     if validation.is_block {
                         self.metrics.record_worker_block_found(&worker_label);
+                        self.stats.record_block(&worker_label).await;
                     }
+                    self.stats
+                        .record_accepted(&worker_label, validation.achieved_difficulty)
+                        .await;
                     debug!(
                         "Share accepted from channel {} (diff: {:?})",
                         channel_id, validation.difficulty
@@ -1469,11 +1550,13 @@ impl PoolServer {
                     };
                     self.metrics.record_share_rejected(&reason);
                     self.metrics.record_worker_share_rejected(&worker_label);
+                    self.stats.record_rejected(&worker_label).await;
                     validation.result
                 }
             }
             Err(e) => {
                 self.metrics.record_share_rejected("validation_error");
+                self.stats.record_rejected(&worker_label).await;
                 warn!("Share validation error: {}", e);
                 zcash_mining_protocol::messages::ShareResult::Rejected(
                     zcash_mining_protocol::messages::RejectReason::InvalidSolution,
@@ -1584,6 +1667,14 @@ impl PoolServer {
     /// Get payout tracker reference
     pub fn payout_tracker(&self) -> &Arc<PayoutTracker> {
         &self.payout_tracker
+    }
+
+    async fn worker_label_for(&self, channel_id: u32) -> String {
+        let channels = self.channels.read().await;
+        channels
+            .get(&channel_id)
+            .map(|channel| resolve_worker_label(&channel.worker_identity, channel_id))
+            .unwrap_or_else(|| format!("channel_{channel_id}"))
     }
 
     /// Get current pool stats

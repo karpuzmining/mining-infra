@@ -29,6 +29,8 @@ pub mod security;
 pub mod server;
 pub mod session;
 pub mod share;
+pub mod solo;
+pub mod stats;
 
 pub use channel::{Channel, ChannelJob};
 pub use config::PoolConfig;
@@ -47,6 +49,8 @@ pub use security::{
 pub use server::{PoolServer, PoolStats};
 pub use session::{ServerMessage, Session, SessionMessage};
 pub use share::{ShareProcessor, ShareValidationResult};
+pub use solo::apply_solo_payout;
+pub use stats::{StatsCollector, StatsSnapshot};
 
 // Re-export JD Server types for convenient access
 pub use zcash_jd_server::{JdServer, JdServerConfig, handle_jd_client};

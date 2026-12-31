@@ -65,7 +65,7 @@ Stratum V2 is the next-generation mining protocol that replaces Stratum V1 with 
 
 - **[JD Client Guide](./jd-client-guide.md)** - Run your own template construction
 - **[Full-Template Mode](./full-template-mode.md)** - Transaction selection and censorship resistance
-- **[Solo Mining Setup](./solo-mining.md)** - Mining directly to Zebra
+- **[Solo Mining Setup](./solo-mining.md)** - Home solo mining against a local node
 
 ### Migration
 

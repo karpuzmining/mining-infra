@@ -5721,6 +5721,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zcash-coinbase",
  "zcash-equihash-validator",
  "zcash-jd-server",
  "zcash-mining-protocol",
