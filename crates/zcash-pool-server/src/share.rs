@@ -21,6 +21,8 @@ pub struct ShareValidationResult {
     pub result: ShareResult,
     /// The share's difficulty (if valid solution)
     pub difficulty: Option<f64>,
+    /// Difficulty actually reached by the share hash, when the solution is valid.
+    pub achieved_difficulty: Option<f64>,
     /// Whether this share is a valid block
     pub is_block: bool,
 }
@@ -57,6 +59,7 @@ impl ShareProcessor {
                 accepted: false,
                 result: ShareResult::Rejected(RejectReason::StaleJob),
                 difficulty: None,
+                achieved_difficulty: None,
                 is_block: false,
             });
         }
@@ -85,6 +88,7 @@ impl ShareProcessor {
                 accepted: false,
                 result: ShareResult::Rejected(RejectReason::Duplicate),
                 difficulty: None,
+                achieved_difficulty: None,
                 is_block: false,
             });
         }
@@ -111,6 +115,7 @@ impl ShareProcessor {
                     "timestamp out of range".to_string(),
                 )),
                 difficulty: None,
+                achieved_difficulty: None,
                 is_block: false,
             });
         }
@@ -153,6 +158,7 @@ impl ShareProcessor {
                         accepted: false,
                         result: ShareResult::Rejected(RejectReason::Duplicate),
                         difficulty: None,
+                        achieved_difficulty: None,
                         is_block: false,
                     });
                 }
@@ -162,6 +168,8 @@ impl ShareProcessor {
                 // (mean payout = ∞) rather than for the fixed unit of work
                 // that each accepted share represents.
                 let difficulty = target_to_difficulty(&Target::from_le_bytes(*share_target));
+                let achieved = target_to_difficulty(&Target::from_le_bytes(hash));
+                let achieved_difficulty = achieved.is_finite().then_some(achieved);
 
                 // Check if this meets block target
                 let is_block = self.meets_target(&hash, block_target);
@@ -175,6 +183,7 @@ impl ShareProcessor {
                     accepted: true,
                     result: ShareResult::Accepted,
                     difficulty: Some(difficulty),
+                    achieved_difficulty,
                     is_block,
                 })
             }
@@ -195,6 +204,7 @@ impl ShareProcessor {
                     accepted: false,
                     result: ShareResult::Rejected(RejectReason::LowDifficulty),
                     difficulty: None,
+                    achieved_difficulty: None,
                     is_block: false,
                 })
             }
@@ -207,6 +217,7 @@ impl ShareProcessor {
                     accepted: false,
                     result: ShareResult::Rejected(RejectReason::InvalidSolution),
                     difficulty: None,
+                    achieved_difficulty: None,
                     is_block: false,
                 })
             }

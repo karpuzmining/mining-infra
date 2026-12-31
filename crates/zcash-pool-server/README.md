@@ -10,6 +10,7 @@ This crate provides a basic pool server that:
 - Distributes Equihash mining jobs from Zebra templates
 - Validates submitted shares using Equihash (200,9)
 - Tracks contributions for PPS payout
+- Optional solo mode: coinbase pays a configured transparent address, no PPS ledger
 - Supports per-miner adaptive difficulty (vardiff)
 
 ## Architecture
@@ -62,8 +63,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `initial_difficulty` | 1.0 | Starting share difficulty |
 | `target_shares_per_minute` | 5.0 | Vardiff target rate |
 | `payout_state_path` | `payout-state.json` | Durable PPS payout state file |
+| `solo_mode` | `false` | Pay the coinbase miner share to `solo_payout_address` |
+| `solo_payout_address` | unset | Transparent address required when `solo_mode` is true |
+| `stats_addr` | unset | Optional `GET /stats` JSON endpoint |
+| `vardiff_enabled` | `true` | Set false to hold `initial_difficulty` |
 | `validation_threads` | 4 | Threads for Equihash validation |
 | `max_connections` | 10000 | Maximum concurrent miners |
+
+Solo mining is documented in [docs/integration/solo-mining.md](../../docs/integration/solo-mining.md).
 
 ## Requirements
 

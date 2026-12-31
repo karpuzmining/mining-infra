@@ -20,6 +20,7 @@ zcash-template-provider = { path = "../zcash-template-provider" }
 zcash-mining-protocol = { path = "../zcash-mining-protocol" }
 zcash-equihash-validator = { path = "../zcash-equihash-validator" }
 zcash-pool-common = { path = "../zcash-pool-common" }
+zcash-coinbase = { path = "../zcash-coinbase" }
 zcash-jd-server = { path = "../zcash-jd-server" }
 sovright-noise = { path = "../sovright-noise" }
 sovright-telemetry = { path = "../sovright-telemetry" }
@@ -40,6 +41,8 @@ zcash-pool-common = { path = "../zcash-pool-common", features = ["test-support"]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tracing-subscriber.workspace = true
 zcash-template-provider = { path = "../zcash-template-provider", features = ["test-support"] }
+zcash-coinbase = { path = "../zcash-coinbase" }
+hex.workspace = true
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]

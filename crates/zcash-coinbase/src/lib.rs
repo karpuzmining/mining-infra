@@ -1,6 +1,8 @@
 //! Zcash coinbase transaction construction and validation
+pub mod address;
 pub mod auth_digest;
 pub mod builder;
+pub mod payout;
 pub mod reward;
 pub mod tx_parse;
 pub mod validator;
